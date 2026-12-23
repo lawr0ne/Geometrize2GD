@@ -114,9 +114,17 @@ bool ImportPopup::init(CCPoint selectedObjectPos) {
     this->m_drawScaleInput->setString("1");
     this->m_drawScaleInput->setID("draw-input");
     this->m_drawScaleInput->setPosition({this->m_popupSize.width / 2 + 65.f, this->m_popupSize.height / 2 - 15.f});
-    this->m_drawScaleInput->getInputNode()->setLabelPlaceholderScale(0.5);
-    this->m_drawScaleInput->getInputNode()->setMaxLabelScale(0.6);
-    this->m_drawScaleInput->setDelegate(static_cast<TextInputDelegate*>(this));
+    // the things i removed here seamed useless and were a pain in the ass so yeah
+    this->m_drawScaleInput->setCallback([this](const std::string& str) {
+        // this does the same as textChanged(); its just easier this way
+        auto num = utils::numFromString<float>(str);
+        if (num.isErr() || num.unwrap() <= 0) {
+            this->m_drawScaleInput->setTextColor(ccc4(255, 0, 0, 255));
+            return;
+        }
+        this->m_drawScaleInput->setTextColor(ccc4(255, 255, 255, 255));
+        this->m_drawScale = num.unwrap();
+    });
 
     this->m_zLayerInput = TextInput::create(50.f, "Int", "bigFont.fnt");
     this->m_zLayerInput->setCommonFilter(CommonFilter::Int);
@@ -124,9 +132,17 @@ bool ImportPopup::init(CCPoint selectedObjectPos) {
     this->m_zLayerInput->setString("0");
     this->m_zLayerInput->setID("zlayer-input");
     this->m_zLayerInput->setPosition({this->m_popupSize.width / 2 - 65.f, this->m_popupSize.height / 2 - 15.f});
-    this->m_zLayerInput->getInputNode()->setLabelPlaceholderScale(0.6);
-    this->m_zLayerInput->getInputNode()->setMaxLabelScale(0.6);
-    this->m_zLayerInput->setDelegate(static_cast<TextInputDelegate*>(this));
+    // the things i removed here seamed useless and were a pain in the ass so yeah
+    this->m_zLayerInput->setCallback([this](const std::string& str) {
+        // this does the same as textChanged(); its just easier this way
+        auto num = utils::numFromString<int>(str);
+        if (num.isErr()) {
+            this->m_zLayerInput->setTextColor(ccc4(255, 0, 0, 255));
+            return;
+        }
+        this->m_zLayerInput->setTextColor(ccc4(255, 255, 255, 255));
+        this->m_zOrderOffset = num.unwrap();
+    });
 
     this->m_parsedView->addChild(this->m_fileLabel);
     this->m_parsedView->addChild(this->m_countLabel);
@@ -203,7 +219,7 @@ void ImportPopup::importJSON(CCObject*) {
     this->m_pickHolder.spawn(
         file::pick(file::PickMode::OpenFile, options),
         [this](file::PickResult result) {
-            this->onFilePicked(result);
+            this->onFilePicked(std::move(result));
         }
     );
 }
@@ -218,19 +234,20 @@ void ImportPopup::onFilePicked(file::PickResult result) {
     // Checks does Result is empty or not
     if (result.isErr()) {
         return Notification::create(
-            fmt::format("Failed to open the file. Error: {}", result.err()),
+            fmt::format("Failed to open the file. Error: {}", result.unwrapErr()),
             NotificationIcon::Error
         )->show();
     }
 
-    auto path = result.unwrap();
+    auto path = std::move(result).unwrap();
     if (!path.has_value()) {
         return;
     }
 
-    this->m_filename = path->filename().string();
+    auto filename = path->filename();
+    this->m_filename = filename ? filename->string() : std::string();
 
-    if (!path->string().ends_with(".json")) {
+    if (path->extension() != "json") {
         return Notification::create(
             "Wrong file format. It must be a .json file!",
             NotificationIcon::Error
@@ -259,15 +276,15 @@ void ImportPopup::onFilePicked(file::PickResult result) {
     };
 
     this->m_parseHolder.spawn(
-        ImportPopup::parseJSON(*path, parse_options),
+        ImportPopup::parseJSON(std::move(*path), parse_options),
         [this](std::optional<core::json2gdo::ParseResult> result) {
             this->onJSONParsed(result);
         }
     );
 }
 
-arc::Future<std::optional<core::json2gdo::ParseResult>> ImportPopup::parseJSON(std::filesystem::path path, core::json2gdo::ParseOptions options) {
-    auto handle = async::runtime().spawnBlocking<Result<matjson::Value>>([path]() {
+arc::Future<std::optional<core::json2gdo::ParseResult>> ImportPopup::parseJSON(asp::fs::Path path, core::json2gdo::ParseOptions options) {
+    auto handle = async::runtime().spawnBlocking<Result<matjson::Value>>([path = std::move(path)] {
         return geode::utils::file::readJson(path);
     });
     auto jsonResult = co_await handle;
@@ -279,16 +296,15 @@ arc::Future<std::optional<core::json2gdo::ParseResult>> ImportPopup::parseJSON(s
                 NotificationIcon::Error
             )->show();
         });
-
-        co_return std::optional<core::json2gdo::ParseResult>(std::nullopt);
+        co_return std::nullopt;
     }
 
-    auto json = jsonResult.unwrap();
-
+    auto json = std::move(jsonResult).unwrap();
     if (auto temp = json["shapes"].asArray())
-        json = temp.unwrap();
+    json = std::move(temp).unwrap();
     else if (auto temp = json.asArray())
-       json = temp.unwrap();
+    json = std::move(temp).unwrap();
+    
     else {
         geode::queueInMainThread([]() {
             Notification::create(
@@ -296,8 +312,7 @@ arc::Future<std::optional<core::json2gdo::ParseResult>> ImportPopup::parseJSON(s
                 NotificationIcon::Error
             )->show();
         });
-
-        co_return std::optional<core::json2gdo::ParseResult>(std::nullopt);
+        co_return std::nullopt;
     }
 
     auto parseResult = co_await core::json2gdo::asyncParse(json, options);
@@ -380,11 +395,20 @@ void ImportPopup::place() {
 
     // Create objects from string and flip Y-axis
     auto objectsArray = activeEditorLayer->createObjectsFromString(this->m_objsString.c_str(), true, true);
-    activeEditorUI->flipObjectsY(objectsArray);
-
-    // Add to undo stack and select objects
-    activeEditorLayer->m_undoObjects->addObject(UndoObject::createWithArray(objectsArray, UndoCommand::Paste));
     activeEditorUI->selectObjects(objectsArray, true);
+
+    // flipObjectsY has no Mac binding, so flip the selection with the editor command instead
+    auto undoList = activeEditorLayer->m_undoObjects;
+    auto lastUndo = undoList->lastObject();
+    activeEditorUI->transformObjectCall(EditCommand::FlipY);
+
+    // Drop the undo step added by the flip, so one undo removes the whole import
+    if (undoList->lastObject() != lastUndo) {
+        undoList->removeLastObject();
+    }
+
+    // Add to undo stack
+    activeEditorLayer->m_undoObjects->addObject(UndoObject::createWithArray(objectsArray, UndoCommand::Paste));
 
     // Update UI and notify user
     activeEditorUI->updateButtons();
@@ -395,34 +419,6 @@ void ImportPopup::place() {
 
     // Closing the popup
     this->keyBackClicked();
-}
-
-// Checks the value inside inputs to avoid unwanted crashes
-void ImportPopup::textChanged(CCTextInputNode *p0) {
-    if (p0 == this->m_drawScaleInput->getInputNode()) {
-        auto num = utils::numFromString<float>(p0->getString());
-        if (num.isErr()) {
-            return p0->setLabelNormalColor(ccc3(255,0,0));
-        }
-
-        auto numUn = num.unwrap();
-        if (numUn <= 0) {
-            return p0->setLabelNormalColor(ccc3(255,0,0));
-        }
-
-        p0->setLabelNormalColor(ccc3(255,255,255));
-        this->m_drawScale = numUn;
-    } else if (p0 == this->m_zLayerInput->getInputNode()) {
-        auto num = utils::numFromString<int>(p0->getString());
-
-        if (num.isErr()) {
-            return p0->setLabelNormalColor(ccc3(255,0,0));
-        }
-
-        auto numUn = num.unwrap();
-        p0->setLabelNormalColor(ccc3(255,255,255));
-        this->m_zOrderOffset = numUn;
-    }
 }
 
 void ImportPopup::keyBackClicked() {
